@@ -64,6 +64,15 @@ func New(options *Options) (*HTTPX, error) {
 	retryablehttpOptions.Timeout = httpx.Options.Timeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
 	retryablehttpOptions.Trace = options.Trace
+	// The spraying defaults wait at least one second before every retry, which
+	// makes transient timeouts under high concurrency both slow and flaky: a
+	// single dropped SYN or a momentarily full accept queue costs the whole
+	// request budget and turns an otherwise identifiable service into
+	// "unknown". Retry almost immediately with capped exponential backoff
+	// instead, so retries recover jitter without serializing the scan.
+	retryablehttpOptions.RetryWaitMin = 100 * time.Millisecond
+	retryablehttpOptions.RetryWaitMax = 1 * time.Second
+	retryablehttpOptions.CheckRetry = fastRetryPolicy()
 	handleHSTS := func(req *http.Request) {
 		if req.Response.Header.Get("Strict-Transport-Security") == "" {
 			return
@@ -338,6 +347,18 @@ func newFastdialerOptions(options *Options) fastdialer.Options {
 	fastdialerOpts.WithDialerHistory = true
 	fastdialerOpts.WithZTLS = options.ZTLS
 	fastdialerOpts.SNIName = options.SniName
+	// Bound a single dial attempt. Without this, one stalled TCP handshake can
+	// consume the whole per-request timeout, leaving no time for a retry and
+	// producing flaky fingerprints. Cap at half the request timeout so at least
+	// one retry fits in the budget, and stay within the dialer's allowed range.
+	dialTimeout := options.Timeout / 2
+	if dialTimeout < time.Second {
+		dialTimeout = time.Second
+	}
+	if dialTimeout > fastdialer.MaxDialerTimeout {
+		dialTimeout = fastdialer.MaxDialerTimeout
+	}
+	fastdialerOpts.DialerTimeout = dialTimeout
 	return fastdialerOpts
 }
 
@@ -415,6 +436,15 @@ get_response:
 			req.Header.Set("Accept-Encoding", "identity")
 			goto get_response
 		}
+		// A body read that fails after the status line and headers arrived
+		// (i/o timeout, reset, unexpected EOF) still leaves a usable response:
+		// header-based fingerprints such as "Server: nginx" do not need the body
+		// at all. Discarding the response here made concurrent scans alternate
+		// between a real fingerprint and "unknown", so keep whatever was dumped.
+		if len(headers) > 0 && isTransientBodyReadError(err) {
+			shouldIgnoreErrors = true
+			shouldIgnoreBodyErrors = true
+		}
 		if !shouldIgnoreErrors {
 			return nil, err
 		}
@@ -423,15 +453,16 @@ get_response:
 	resp.RawHeaders = string(headers)
 	var respbody []byte
 	if !shouldSkipBodyRead {
-		var err error
-		respbody, err = io.ReadAll(io.LimitReader(httpresp.Body, h.Options.MaxResponseBodySizeToRead))
-		if err != nil && !shouldIgnoreBodyErrors {
-			return nil, err
-		}
+		respbody, _ = io.ReadAll(io.LimitReader(httpresp.Body, h.Options.MaxResponseBodySizeToRead))
+		// A body read that times out or is truncated still leaves the response
+		// headers and whatever bytes arrived intact. Dropping the whole response
+		// here turned header-based fingerprints (e.g. Server: nginx) into
+		// "unknown" whenever a slow server exceeded the deadline, so keep the
+		// partial response and fingerprint what is available.
 	}
 
 	closeErr := httpresp.Body.Close()
-	if closeErr != nil && !shouldIgnoreBodyErrors {
+	if closeErr != nil && !shouldIgnoreBodyErrors && len(respbody) == 0 {
 		return nil, closeErr
 	}
 
