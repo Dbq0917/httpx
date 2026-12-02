@@ -82,6 +82,7 @@ __all__ = [
     "RequestNotRead",
     "Response",
     "ResponseNotRead",
+    "Retry",
     "stream",
     "StreamClosed",
     "StreamConsumed",

@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 * Expose `FunctionAuth` from the public API. (#3699)
+* Add configurable request retries via `httpx.Retry`, supporting exponential
+  backoff with jitter, retryable status codes, `Retry-After` handling and hard
+  budget limits. Retries apply to read-only methods with replayable request
+  bodies only.
 
 ## 0.28.1 (6th December, 2024)
 

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import datetime
 import os
+import random
+import time
 import typing
 
 from ._models import Headers
@@ -10,7 +13,7 @@ from ._urls import URL
 if typing.TYPE_CHECKING:
     import ssl  # pragma: no cover
 
-__all__ = ["Limits", "Proxy", "Timeout", "create_ssl_context"]
+__all__ = ["Limits", "Proxy", "Retry", "Timeout", "create_ssl_context"]
 
 
 class UnsetType:
@@ -198,6 +201,151 @@ class Limits:
         )
 
 
+# Hard safety limits. No configuration is ever allowed to exceed these.
+_MAX_RETRY_ATTEMPTS = 10
+_MAX_BACKOFF_WAIT = 60.0
+
+# Methods that are defined as safe and idempotent by RFC 9110.
+_DEFAULT_RETRY_METHODS = frozenset(("GET", "HEAD", "OPTIONS", "TRACE"))
+
+# Status codes that indicate a transient upstream failure.
+_DEFAULT_RETRY_STATUS_CODES = frozenset((429, 502, 503, 504))
+
+
+class Retry:
+    """
+    Configuration for automatic retrying of failed requests.
+
+    Retries are only ever applied to the configured read-only (safe and
+    idempotent) HTTP methods, and only when the request body can be replayed.
+    Write requests are not retried unless their method is explicitly included
+    in `retry_on_methods`.
+
+    **Parameters:**
+
+    * **max_attempts** - Maximum number of retries, i.e. how many times a
+            request may be sent again after the initial attempt. Defaults to 0,
+            which disables retrying. Clamped so it never exceeds
+            the hard retry limit.
+    * **backoff_factor** - Base delay in seconds used for exponential backoff.
+            The delay before attempt *n* is `backoff_factor * 2 ** (n - 1)`.
+    * **backoff_max** - Upper bound in seconds for the computed backoff delay.
+            Clamped so it never exceeds the hard backoff limit.
+    * **jitter** - Random spread applied to the backoff delay. When greater
+            than zero, the actual sleep is drawn uniformly from between the
+            un-jittered delay and that value plus `jitter`, to avoid a
+            thundering herd of synchronized retries.
+    * **status_codes** - The set of HTTP response status codes that trigger a
+            retry.
+    * **retry_on_methods** - The set of HTTP methods that are eligible for
+            retrying.
+    * **respect_retry_after** - Whether to honour the `Retry-After` response
+            header on retryable responses.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_attempts: int = 0,
+        backoff_factor: float = 0.1,
+        backoff_max: float = _MAX_BACKOFF_WAIT,
+        jitter: float = 0.0,
+        status_codes: typing.Iterable[int] = _DEFAULT_RETRY_STATUS_CODES,
+        retry_on_methods: typing.Iterable[str] = _DEFAULT_RETRY_METHODS,
+        respect_retry_after: bool = True,
+    ) -> None:
+        if max_attempts < 0:
+            raise ValueError("max_attempts must be greater than or equal to 0.")
+        if backoff_factor < 0:
+            raise ValueError("backoff_factor must be greater than or equal to 0.")
+        if backoff_max < 0:
+            raise ValueError("backoff_max must be greater than or equal to 0.")
+        if jitter < 0:
+            raise ValueError("jitter must be greater than or equal to 0.")
+
+        # The configured budget may not exceed the hard safety limits.
+        self.max_attempts = min(int(max_attempts), _MAX_RETRY_ATTEMPTS)
+        self.backoff_factor = float(backoff_factor)
+        self.backoff_max = min(float(backoff_max), _MAX_BACKOFF_WAIT)
+        self.jitter = float(jitter)
+        self.status_codes = frozenset(status_codes)
+        self.retry_on_methods = frozenset(method.upper() for method in retry_on_methods)
+        self.respect_retry_after = respect_retry_after
+
+    def is_method_retryable(self, method: str) -> bool:
+        return method.upper() in self.retry_on_methods
+
+    def is_retryable_response(self, response_status_code: int) -> bool:
+        return response_status_code in self.status_codes
+
+    def _parse_retry_after(self, value: str) -> float | None:
+        # Either a number of delta-seconds, or an HTTP-date.
+        if value.isdigit():
+            return float(value)
+        try:
+            retry_at = _parse_http_date(value)
+        except (TypeError, ValueError):
+            return None
+        if retry_at is None:
+            return None
+        if retry_at.tzinfo is None:
+            # HTTP-dates are always expressed in GMT. `parsedate_to_datetime`
+            # returns a naive datetime, so attach UTC before comparing.
+            retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, retry_at.timestamp() - time.time())
+
+    def backoff_wait(self, retry_number: int, retry_after: str | None) -> float:
+        """
+        Return the number of seconds to wait before the given retry attempt.
+
+        `retry_number` is 1-based for the first retry. The returned value is
+        always capped at `backoff_max` (itself capped at the hard backoff limit).
+        """
+        delay = self.backoff_factor * (2 ** (retry_number - 1))
+        delay = min(delay, self.backoff_max)
+
+        if self.jitter:
+            delay = float(random.uniform(delay, delay + self.jitter))
+
+        if self.respect_retry_after and retry_after:
+            retry_after_delay = self._parse_retry_after(retry_after)
+            if retry_after_delay is not None:
+                delay = max(delay, retry_after_delay)
+
+        return float(min(delay, self.backoff_max))
+
+    def __eq__(self, other: typing.Any) -> bool:
+        return (
+            isinstance(other, self.__class__)
+            and self.max_attempts == other.max_attempts
+            and self.backoff_factor == other.backoff_factor
+            and self.backoff_max == other.backoff_max
+            and self.jitter == other.jitter
+            and self.status_codes == other.status_codes
+            and self.retry_on_methods == other.retry_on_methods
+            and self.respect_retry_after == other.respect_retry_after
+        )
+
+    def __repr__(self) -> str:
+        class_name = self.__class__.__name__
+        return (
+            f"{class_name}(max_attempts={self.max_attempts}, "
+            f"backoff_factor={self.backoff_factor}, "
+            f"backoff_max={self.backoff_max}, jitter={self.jitter}, "
+            f"status_codes={sorted(self.status_codes)!r}, "
+            f"retry_on_methods={sorted(self.retry_on_methods)!r}, "
+            f"respect_retry_after={self.respect_retry_after})"
+        )
+
+
+def _parse_http_date(value: str) -> datetime.datetime | None:
+    # Kept as a module level indirection so the import cost of `email.utils`
+    # is only paid when a `Retry-After` HTTP-date actually needs parsing.
+    from email.utils import parsedate_to_datetime
+
+    return parsedate_to_datetime(value)
+
+
 class Proxy:
     def __init__(
         self,
@@ -246,3 +394,4 @@ class Proxy:
 DEFAULT_TIMEOUT_CONFIG = Timeout(timeout=5.0)
 DEFAULT_LIMITS = Limits(max_connections=100, max_keepalive_connections=20)
 DEFAULT_MAX_REDIRECTS = 20
+_DEFAULT_RETRY_CONFIG = Retry()

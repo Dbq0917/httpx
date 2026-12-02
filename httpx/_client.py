@@ -9,16 +9,21 @@ import warnings
 from contextlib import asynccontextmanager, contextmanager
 from types import TracebackType
 
+import anyio
+
 from .__version__ import __version__
 from ._auth import Auth, BasicAuth, FunctionAuth
 from ._config import (
+    _DEFAULT_RETRY_CONFIG,
     DEFAULT_LIMITS,
     DEFAULT_MAX_REDIRECTS,
     DEFAULT_TIMEOUT_CONFIG,
     Limits,
     Proxy,
+    Retry,
     Timeout,
 )
+from ._content import ByteStream
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
     InvalidURL,
@@ -196,6 +201,7 @@ class BaseClient:
         timeout: TimeoutTypes = DEFAULT_TIMEOUT_CONFIG,
         follow_redirects: bool = False,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        retry: Retry = _DEFAULT_RETRY_CONFIG,
         event_hooks: None | (typing.Mapping[str, list[EventHook]]) = None,
         base_url: URL | str = "",
         trust_env: bool = True,
@@ -212,6 +218,7 @@ class BaseClient:
         self._timeout = Timeout(timeout)
         self.follow_redirects = follow_redirects
         self.max_redirects = max_redirects
+        self._retry = retry
         self._event_hooks = {
             "request": list(event_hooks.get("request", [])),
             "response": list(event_hooks.get("response", [])),
@@ -257,6 +264,20 @@ class BaseClient:
     @timeout.setter
     def timeout(self, timeout: TimeoutTypes) -> None:
         self._timeout = Timeout(timeout)
+
+    @property
+    def retry(self) -> Retry:
+        return self._retry
+
+    @retry.setter
+    def retry(self, retry: Retry) -> None:
+        self._retry = retry
+
+    def _is_request_replayable(self, request: Request) -> bool:
+        # Only in-memory request bodies can safely be sent more than once.
+        # Streaming bodies (iterators, generators, file-like uploads) are
+        # consumed on the first attempt and must never be replayed.
+        return isinstance(request.stream, ByteStream)
 
     @property
     def event_hooks(self) -> dict[str, list[EventHook]]:
@@ -625,6 +646,9 @@ class Client(BaseClient):
     * **limits** - *(optional)* The limits configuration to use.
     * **max_redirects** - *(optional)* The maximum number of redirect responses
     that should be followed.
+    * **retry** - *(optional)* The retry configuration to use. By default
+    retrying is disabled; configure an `httpx.Retry(...)` instance to retry
+    transient failures on read-only requests.
     * **base_url** - *(optional)* A URL to use as the base when building
     request URLs.
     * **transport** - *(optional)* A transport class to use for sending requests
@@ -654,6 +678,7 @@ class Client(BaseClient):
         follow_redirects: bool = False,
         limits: Limits = DEFAULT_LIMITS,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        retry: Retry = _DEFAULT_RETRY_CONFIG,
         event_hooks: None | (typing.Mapping[str, list[EventHook]]) = None,
         base_url: URL | str = "",
         transport: BaseTransport | None = None,
@@ -667,6 +692,7 @@ class Client(BaseClient):
             timeout=timeout,
             follow_redirects=follow_redirects,
             max_redirects=max_redirects,
+            retry=retry,
             event_hooks=event_hooks,
             base_url=base_url,
             trust_env=trust_env,
@@ -976,7 +1002,7 @@ class Client(BaseClient):
             for hook in self._event_hooks["request"]:
                 hook(request)
 
-            response = self._send_single_request(request)
+            response = self._send_single_request_with_retries(request)
             try:
                 for hook in self._event_hooks["response"]:
                     hook(response)
@@ -997,6 +1023,45 @@ class Client(BaseClient):
             except BaseException as exc:
                 response.close()
                 raise exc
+
+    def _send_single_request_with_retries(self, request: Request) -> Response:
+        retry = self._retry
+        retry_enabled = (
+            retry.max_attempts > 0
+            and retry.is_method_retryable(request.method)
+            and self._is_request_replayable(request)
+        )
+
+        if not retry_enabled:
+            return self._send_single_request(request)
+
+        attempts = 0
+        while True:
+            response = self._send_single_request(request)
+
+            if attempts >= retry.max_attempts or not retry.is_retryable_response(
+                response.status_code
+            ):
+                return response
+
+            # Drain and close the previous response body before retrying, so
+            # the underlying connection is released back to the pool.
+            response.read()
+            response.close()
+
+            retry_after = response.headers.get("Retry-After")
+            wait = retry.backoff_wait(attempts + 1, retry_after)
+            logger.info(
+                "HTTP Retry: %s %s received %d, retrying in %.3fs (attempt %d/%d)",
+                request.method,
+                request.url,
+                response.status_code,
+                wait,
+                attempts + 1,
+                retry.max_attempts,
+            )
+            time.sleep(wait)
+            attempts += 1
 
     def _send_single_request(self, request: Request) -> Response:
         """
@@ -1339,6 +1404,9 @@ class AsyncClient(BaseClient):
     * **limits** - *(optional)* The limits configuration to use.
     * **max_redirects** - *(optional)* The maximum number of redirect responses
     that should be followed.
+    * **retry** - *(optional)* The retry configuration to use. By default
+    retrying is disabled; configure an `httpx.Retry(...)` instance to retry
+    transient failures on read-only requests.
     * **base_url** - *(optional)* A URL to use as the base when building
     request URLs.
     * **transport** - *(optional)* A transport class to use for sending requests
@@ -1367,6 +1435,7 @@ class AsyncClient(BaseClient):
         follow_redirects: bool = False,
         limits: Limits = DEFAULT_LIMITS,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        retry: Retry = _DEFAULT_RETRY_CONFIG,
         event_hooks: None | (typing.Mapping[str, list[EventHook]]) = None,
         base_url: URL | str = "",
         transport: AsyncBaseTransport | None = None,
@@ -1381,6 +1450,7 @@ class AsyncClient(BaseClient):
             timeout=timeout,
             follow_redirects=follow_redirects,
             max_redirects=max_redirects,
+            retry=retry,
             event_hooks=event_hooks,
             base_url=base_url,
             trust_env=trust_env,
@@ -1691,7 +1761,7 @@ class AsyncClient(BaseClient):
             for hook in self._event_hooks["request"]:
                 await hook(request)
 
-            response = await self._send_single_request(request)
+            response = await self._send_single_request_with_retries(request)
             try:
                 for hook in self._event_hooks["response"]:
                     await hook(response)
@@ -1713,6 +1783,45 @@ class AsyncClient(BaseClient):
             except BaseException as exc:
                 await response.aclose()
                 raise exc
+
+    async def _send_single_request_with_retries(self, request: Request) -> Response:
+        retry = self._retry
+        retry_enabled = (
+            retry.max_attempts > 0
+            and retry.is_method_retryable(request.method)
+            and self._is_request_replayable(request)
+        )
+
+        if not retry_enabled:
+            return await self._send_single_request(request)
+
+        attempts = 0
+        while True:
+            response = await self._send_single_request(request)
+
+            if attempts >= retry.max_attempts or not retry.is_retryable_response(
+                response.status_code
+            ):
+                return response
+
+            # Drain and close the previous response body before retrying, so
+            # the underlying connection is released back to the pool.
+            await response.aread()
+            await response.aclose()
+
+            retry_after = response.headers.get("Retry-After")
+            wait = retry.backoff_wait(attempts + 1, retry_after)
+            logger.info(
+                "HTTP Retry: %s %s received %d, retrying in %.3fs (attempt %d/%d)",
+                request.method,
+                request.url,
+                response.status_code,
+                wait,
+                attempts + 1,
+                retry.max_attempts,
+            )
+            await anyio.sleep(wait)
+            attempts += 1
 
     async def _send_single_request(self, request: Request) -> Response:
         """
